@@ -18,3 +18,7 @@ npm test
 ```
 
 Tests exercise the actual generated application and both legacy namespaces. For a new book add a configuration and run the build during its existing Pages workflow. Use the default branch checkout to obtain the latest shared version. A scheduled build in consuming repositories refreshes published copies without changes to book content.
+
+## Audiobook generator
+
+See [audiobook/README.md](audiobook/README.md) for the shared chapter-based MP3 generator for Pandoc Markdown book repositories. It runs independently of the PDF viewer build.

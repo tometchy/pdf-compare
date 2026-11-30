@@ -1,0 +1,22 @@
+name: Audiobook tests
+on:
+  pull_request:
+    paths:
+      - 'audiobook/**'
+      - '.github/workflows/audiobook.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'audiobook/**'
+      - '.github/workflows/audiobook.yml'
+jobs:
+  chapter-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg pandoc
+      - run: pip install requests PyYAML
+      - run: python -m unittest discover -s audiobook/tests -v
