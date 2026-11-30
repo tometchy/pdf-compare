@@ -1,0 +1,5 @@
+edge-tts>=7.0,<9
+requests>=2.31,<3
+piper-tts>=1.3,<2
+PyYAML>=6,<7
+google-genai>=2.25,<3
