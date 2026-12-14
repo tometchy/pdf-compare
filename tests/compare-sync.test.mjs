@@ -370,3 +370,44 @@ test("collaboration preserves the previous single-user local database", async ()
   const restored = await createApp({}, factory);
   assert.equal(restored.context.highlightStore.get("polish", 1).length, 1);
 });
+
+test("collaboration retries a concurrent commit without writing the other person's file", async () => {
+  const account = {id: 123, login: "alice"};
+  const cfg = {...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"};
+  const app = await createApp(cfg, new IDBFactory(), [response(200, account), response(404), response(404), response(404)]);
+  await addHighlight(app);
+  app.replies.push(response(200, account), response(404), response(409));
+  assert.equal(await app.context.pushHighlights(), false);
+  expectWarning(app, true);
+  app.replies.push(response(200, account), response(404), response(200, {content: {sha: "alice-sha"}}), response(404), response(404));
+  assert.equal(await app.context.pushHighlights(), true);
+  expectWarning(app, false);
+  assert.equal(app.requests.filter(r => r.method === "PUT").length, 2);
+  assert.ok(app.requests.filter(r => r.method === "PUT").every(r => r.url.endsWith("/123.json")));
+});
+
+test("collaboration refuses to overwrite a changed own file", async () => {
+  const account = {id: 123, login: "alice"};
+  const layer = (sha) => response(200, { type: "file", sha, encoding: "base64", content: btoa(JSON.stringify({version: 1, author: {id: "123", login: "alice"}, highlights: {english: {}, polish: {}}})) });
+  const app = await createApp({...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"},
+    new IDBFactory(), [response(200, account), layer("old-sha"), response(404), response(404)]);
+  await addHighlight(app);
+  app.replies.push(response(200, account), layer("new-sha"), response(404), response(404));
+  assert.equal(await app.context.pushHighlights(), false);
+  assert.equal(app.requests.filter(r => r.method === "PUT").length, 0);
+  assert.equal(app.context.highlightStore.get("polish", 1).length, 1);
+  expectWarning(app, true);
+});
+
+test("collaboration permits replacing an expired PAT for the same account with pending edits", async () => {
+  const account = {id: 123, login: "alice"};
+  const app = await createApp({...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"},
+    new IDBFactory(), [response(200, account), response(404), response(404), response(404)]);
+  await addHighlight(app);
+  const form = app.document.querySelector("#sync-form");
+  form.elements.token.value = "replacement-token";
+  app.replies.push(response(200, account));
+  await form.emit("submit", {preventDefault() {}});
+  assert.equal(app.storage.getItem(prefix + "sync:token"), "replacement-token");
+  expectWarning(app, true);
+});

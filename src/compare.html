@@ -687,7 +687,7 @@
     }
 
     async function githubFile(configuration) {
-      const response = await fetch(githubApiUrl(configuration), { headers: githubHeaders(configuration) });
+      const response = await fetch(githubApiUrl(configuration), { headers: githubHeaders(configuration), cache: "no-store" });
       if (response.status === 404) return null;
       if (!response.ok) throw new Error(`GitHub odpowiedział kodem ${response.status} (${response.statusText || "brak opisu"}). Sprawdź repozytorium, ścieżkę pliku, token i jego uprawnienia.`);
       let file;
@@ -1063,8 +1063,8 @@
       const previous = syncConfiguration();
       const next = Object.fromEntries(["owner", "repository", "path", "token", "mode"].map(name => [name, syncForm.elements[name].value.trim()]));
       if (previous.mode === "collaborate" || next.mode === "collaborate") {
-        if (syncInProgress || syncPending || highlightStore.unsaved) {
-          setSyncStatus("Najpierw zakończ synchronizację oczekujących zmian.", "error");
+        if (syncInProgress) {
+          setSyncStatus("Najpierw zakończ trwającą synchronizację.", "error");
           return;
         }
         syncInProgress = true;
@@ -1075,7 +1075,17 @@
             next.accountId = account.id;
             next.login = account.login;
           }
-          if (syncPending || highlightStore.unsaved) throw new Error("Podczas konfiguracji powstały lokalne zmiany.");
+          if (syncPending || highlightStore.unsaved) {
+            if (previous.mode !== "collaborate" || next.mode !== "collaborate" || collaborationScope(previous) !== collaborationScope(next)) {
+              throw new Error("Najpierw wyślij oczekujące lokalne zmiany. Możesz wymienić token tego samego konta.");
+            }
+            // Permit recovery from an expired/revoked PAT without losing the queue.
+            saveValue("sync:token", next.token);
+            saveValue("sync:login", next.login);
+            updateSyncInterface();
+            syncTimer = setTimeout(pushHighlights, 0);
+            return;
+          }
           Object.entries(next).forEach(([name, value]) => saveValue("sync:" + (name === "accountId" ? "account-id" : name), value));
           window.location.reload();
         } catch (error) {
