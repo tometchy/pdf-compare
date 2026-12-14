@@ -1,8 +1,9 @@
 // Keep drawing and GitHub snapshots independent of browser storage write failures.
 // Only highlights use IndexedDB; the small UI/sync settings stay in localStorage.
-export async function createHighlightStore({ storage, databaseFactory, onChange = () => {}, onError = () => {} }) {
-  const prefix = "__NAMESPACE__:";
-  const legacyPattern = /^__NAMESPACE__:(english|polish):highlights:(\d+)$/;
+export async function createHighlightStore({ storage, databaseFactory, namespace = "__NAMESPACE__", onChange = () => {}, onError = () => {} }) {
+  const prefix = namespace + ":";
+  const legacyPattern = /^(english|polish):highlights:(\d+)$/;
+  const legacyMatch = (key) => key?.startsWith(prefix) ? key.slice(prefix.length).match(legacyPattern) : null;
   const pages = new Map();
   const dirty = new Map();
   let revision = 0;
@@ -23,7 +24,7 @@ export async function createHighlightStore({ storage, databaseFactory, onChange 
   try {
     for (let index = 0; index < storage.length; index += 1) {
       const key = storage.key(index);
-      const match = key?.match(legacyPattern);
+      const match = legacyMatch(key);
       if (!match) continue;
       const strokes = JSON.parse(storage.getItem(key) || "[]");
       if (Array.isArray(strokes)) legacy.set(key, strokes);
@@ -33,7 +34,7 @@ export async function createHighlightStore({ storage, databaseFactory, onChange 
   try {
     if (!databaseFactory) throw new Error("IndexedDB jest niedostępne.");
     database = await new Promise((resolve, reject) => {
-      const request = databaseFactory.open("__NAMESPACE__-highlights", 1);
+      const request = databaseFactory.open(namespace + "-highlights", 1);
       request.onupgradeneeded = () => request.result.createObjectStore("pages");
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
@@ -52,7 +53,7 @@ export async function createHighlightStore({ storage, databaseFactory, onChange 
     });
     if (!migrated) {
       for (const [key, strokes] of legacy) {
-        const match = key.match(legacyPattern);
+        const match = legacyMatch(key);
         pages.set(`${match[1]}:${match[2]}`, strokes);
       }
       await transaction(true, (store) => {
@@ -69,7 +70,7 @@ export async function createHighlightStore({ storage, databaseFactory, onChange 
     database?.close();
     database = undefined;
     for (const [key, strokes] of legacy) {
-      const match = key.match(legacyPattern);
+      const match = legacyMatch(key);
       pages.set(`${match[1]}:${match[2]}`, strokes);
     }
     onError(error);

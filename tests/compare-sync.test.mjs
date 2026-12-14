@@ -73,7 +73,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()) {
+async function createApp(initialStorage = {}, databaseFactory = new IDBFactory(), initialReplies = []) {
   const values = new Map(Object.entries(initialStorage));
   const storage = {
     get length() { return values.size; },
@@ -93,7 +93,7 @@ async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()
   window.indexedDB = databaseFactory;
   window.location = { href: "https://example.test/compare.html" };
   const requests = [];
-  const replies = [];
+  const replies = [...initialReplies];
   let timerId = 0;
   const context = createContext({
     document,
@@ -122,7 +122,7 @@ async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()
     }
   });
   await runInContext(`(async () => { ${applicationScript}
-    Object.assign(globalThis, { highlightDataChanged, localHighlightData, applyHighlightData, pushHighlights, highlightStore });
+    Object.assign(globalThis, { highlightDataChanged, localHighlightData, applyHighlightData, pushHighlights, highlightStore, syncCollaboration, peerStrokes, collaborationScope });
   })()`, context, { filename: "docs/compare.html" });
   // Finish the optional startup pull, without advancing any autosync timers.
   await new Promise(setImmediate);
@@ -331,4 +331,83 @@ test("an unchanged remote SHA still preserves a nonempty local database", async 
   assert.equal(app.context.highlightStore.get("polish", 1).length, 1);
   assert.equal(app.context.highlightStore.get("english", 110).length, 0);
   assert.equal(app.requests.some((request) => request.method === "PUT"), false);
+});
+
+test("collaboration uploads only the authenticated account file and reads peer/legacy layers", async () => {
+  const account = { id: 123, login: "alice" };
+  const peer = { id: "456", login: "bob" };
+  const strokes = [{ tool: "light", points: [[0.1, 0.2]] }];
+  const layer = (author) => response(200, { type: "file", sha: "peer-sha", encoding: "base64", content: btoa(JSON.stringify({version: 1, author, highlights: { english: {}, polish: {1: strokes} }})) });
+  const app = await createApp({
+    ...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"
+  }, new IDBFactory(), [response(200, account), response(404), response(404), response(404)]);
+  await addHighlight(app);
+  app.replies.push(response(200, account), response(404), response(200, {content: {sha: "alice-sha"}}),
+    response(200, [{type: "file", name: "123.json"}, {type: "file", name: "456.json"}]), layer(undefined), layer(peer));
+  assert.equal(await app.context.pushHighlights(), true);
+  const puts = app.requests.filter(r => r.method === "PUT");
+  assert.equal(puts.length, 1);
+  assert.match(puts[0].url, /highlights\.json\.users\/123\.json$/);
+  const uploaded = JSON.parse(atob(JSON.parse(puts[0].body).content));
+  assert.deepEqual(uploaded.author, {id: "123", login: "alice"});
+  assert.equal(app.context.peerStrokes("polish", 1).length, 2);
+  assert.equal(app.context.peerStrokes("polish", 1)[1].login, "bob");
+  assert.equal(app.context.highlightStore.get("polish", 1).length, 1);
+  expectWarning(app, false);
+  await addHighlight(app);
+  app.replies.push(response(200, {id: 456, login: "bob"}));
+  assert.equal(await app.context.pushHighlights(), false);
+  assert.equal(app.requests.filter(r => r.method === "PUT").length, 1);
+  expectWarning(app, true);
+});
+
+test("collaboration preserves the previous single-user local database", async () => {
+  const factory = new IDBFactory();
+  const original = await createApp({}, factory);
+  await addHighlight(original);
+  const app = await createApp({...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"}, factory);
+  assert.equal(app.context.highlightStore.get("polish", 1).length, 0);
+  const restored = await createApp({}, factory);
+  assert.equal(restored.context.highlightStore.get("polish", 1).length, 1);
+});
+
+test("collaboration retries a concurrent commit without writing the other person's file", async () => {
+  const account = {id: 123, login: "alice"};
+  const cfg = {...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"};
+  const app = await createApp(cfg, new IDBFactory(), [response(200, account), response(404), response(404), response(404)]);
+  await addHighlight(app);
+  app.replies.push(response(200, account), response(404), response(409));
+  assert.equal(await app.context.pushHighlights(), false);
+  expectWarning(app, true);
+  app.replies.push(response(200, account), response(404), response(200, {content: {sha: "alice-sha"}}), response(404), response(404));
+  assert.equal(await app.context.pushHighlights(), true);
+  expectWarning(app, false);
+  assert.equal(app.requests.filter(r => r.method === "PUT").length, 2);
+  assert.ok(app.requests.filter(r => r.method === "PUT").every(r => r.url.endsWith("/123.json")));
+});
+
+test("collaboration refuses to overwrite a changed own file", async () => {
+  const account = {id: 123, login: "alice"};
+  const layer = (sha) => response(200, { type: "file", sha, encoding: "base64", content: btoa(JSON.stringify({version: 1, author: {id: "123", login: "alice"}, highlights: {english: {}, polish: {}}})) });
+  const app = await createApp({...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"},
+    new IDBFactory(), [response(200, account), layer("old-sha"), response(404), response(404)]);
+  await addHighlight(app);
+  app.replies.push(response(200, account), layer("new-sha"), response(404), response(404));
+  assert.equal(await app.context.pushHighlights(), false);
+  assert.equal(app.requests.filter(r => r.method === "PUT").length, 0);
+  assert.equal(app.context.highlightStore.get("polish", 1).length, 1);
+  expectWarning(app, true);
+});
+
+test("collaboration permits replacing an expired PAT for the same account with pending edits", async () => {
+  const account = {id: 123, login: "alice"};
+  const app = await createApp({...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"},
+    new IDBFactory(), [response(200, account), response(404), response(404), response(404)]);
+  await addHighlight(app);
+  const form = app.document.querySelector("#sync-form");
+  form.elements.token.value = "replacement-token";
+  app.replies.push(response(200, account));
+  await form.emit("submit", {preventDefault() {}});
+  assert.equal(app.storage.getItem(prefix + "sync:token"), "replacement-token");
+  expectWarning(app, true);
 });

@@ -492,11 +492,13 @@
         <label class="sync-field sync-field-wide">Token GitHub<input name="token" type="password" autocomplete="off" placeholder="github_pat_…" required></label>
         <label class="sync-field sync-field-wide">Tryb
           <select name="mode">
-            <option value="write">Odczyt i zapis</option>
+            <option value="write">Odczyt i zapis (jedna osoba)</option>
+            <option value="collaborate">Współpraca (osobne pliki użytkowników)</option>
             <option value="read">Tylko odczyt (urządzenie do podglądu)</option>
           </select>
         </label>
       </div>
+      <p class="sync-description">We współpracy obie osoby wpisują ten sam adres repozytorium i tę samą ścieżkę JSON, ale własne tokeny GitHub. Żółte zakreślenia są własne, niebieskie należą do współpracownika, szare to dotychczasowe wspólne zakreślenia (tylko podgląd). Nazwa autora pojawia się przy jego kresce.</p>
       <p id="sync-status" class="sync-status" role="status" aria-live="polite">Synchronizacja nie jest jeszcze skonfigurowana.</p>
       <div class="sync-actions">
         <button id="sync-disable" type="button">Wyłącz synchronizację</button>
@@ -534,6 +536,7 @@
     let syncChangeVersion = 0;
     let lastSyncPull = 0;
     let highlightStore;
+    let peerLayers = [];
     setSyncPending(syncPending);
 
     function warnBeforeUnload(event) {
@@ -568,6 +571,11 @@
       const token = url.searchParams.get("token")?.trim();
       if (!token) return false;
 
+      if (savedValue("sync:mode", "") === "collaborate" || savedValue("sync:pending", "") === "true") {
+        ["token", "owner", "repository", "path"].forEach((name) => url.searchParams.delete(name));
+        history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+        return false;
+      }
       const sharedValues = {
         owner: url.searchParams.get("owner")?.trim() || savedValue("sync:owner", __OWNER_JSON__).trim() || __OWNER_JSON__,
         repository: url.searchParams.get("repository")?.trim() || savedValue("sync:repository", __REPO_JSON__).trim() || __REPO_JSON__,
@@ -593,12 +601,14 @@
         repository: savedValue("sync:repository", "").trim(),
         path: savedValue("sync:path", "highlights.json").trim() || "highlights.json",
         token: savedValue("sync:token", "").trim(),
-        mode: savedValue("sync:mode", "write") === "read" ? "read" : "write"
+        mode: ["read", "collaborate"].includes(savedValue("sync:mode", "write")) ? savedValue("sync:mode", "write") : "write",
+        accountId: savedValue("sync:account-id", ""),
+        login: savedValue("sync:login", "")
       };
     }
 
     function syncIsConfigured(configuration = syncConfiguration()) {
-      return Boolean(configuration.owner && configuration.repository && configuration.path && configuration.token);
+      return Boolean(configuration.owner && configuration.repository && configuration.path && configuration.token && (configuration.mode !== "collaborate" || /^\d+$/.test(configuration.accountId)));
     }
 
     function setSyncStatus(message, kind = "") {
@@ -644,8 +654,8 @@
       syncDisable.disabled = !syncIsConfigured(configuration);
       setReadOnlyMode(syncIsConfigured(configuration) && configuration.mode === "read");
       if (!syncIsConfigured(configuration)) setSyncStatus("Synchronizacja nie jest jeszcze skonfigurowana.");
-      else if (syncPending && configuration.mode === "write") setSyncStatus("Lokalne zmiany czekają na wysłanie.");
-      else setSyncStatus(configuration.mode === "read" ? "Połączono w trybie tylko do odczytu." : "Synchronizacja jest skonfigurowana.");
+      else if (syncPending && configuration.mode !== "read") setSyncStatus("Lokalne zmiany czekają na wysłanie.");
+      else setSyncStatus(configuration.mode === "collaborate" ? `Współpraca: ${configuration.login}` : configuration.mode === "read" ? "Połączono w trybie tylko do odczytu." : "Synchronizacja jest skonfigurowana.");
     }
 
     function githubApiUrl(configuration) {
@@ -677,7 +687,7 @@
     }
 
     async function githubFile(configuration) {
-      const response = await fetch(githubApiUrl(configuration), { headers: githubHeaders(configuration) });
+      const response = await fetch(githubApiUrl(configuration), { headers: githubHeaders(configuration), cache: "no-store" });
       if (response.status === 404) return null;
       if (!response.ok) throw new Error(`GitHub odpowiedział kodem ${response.status} (${response.statusText || "brak opisu"}). Sprawdź repozytorium, ścieżkę pliku, token i jego uprawnienia.`);
       let file;
@@ -765,7 +775,126 @@
       return Number.isFinite(lastUploadedAt) && Number.isFinite(remoteUpdatedAt) && remoteUpdatedAt <= lastUploadedAt;
     }
 
+
+    function collaborationScope(configuration) {
+      return storagePrefix + "collab:" + encodeURIComponent(JSON.stringify([
+        configuration.owner.toLowerCase(), configuration.repository.toLowerCase(),
+        configuration.path, configuration.accountId
+      ]));
+    }
+    function collaborationPath(configuration, id = configuration.accountId) {
+      return configuration.path + ".users/" + id + ".json";
+    }
+    async function authenticatedAccount(configuration) {
+      const response = await fetch("https://api.github.com/user", { headers: githubHeaders(configuration), cache: "no-store" });
+      if (!response.ok) throw new Error("Nie udało się ustalić konta GitHub (HTTP " + response.status + ").");
+      const account = await response.json();
+      if (!Number.isSafeInteger(account.id) || account.id <= 0 || !/^[a-zA-Z0-9-]+$/.test(account.login)) {
+        throw new Error("Token musi należeć do osobistego konta GitHub.");
+      }
+      return { id: String(account.id), login: account.login };
+    }
+    async function readLayer(configuration, authorId) {
+      const file = await githubFile(configuration);
+      if (!file) return null;
+      const data = parseRemoteHighlightData(await githubFileContents(file, configuration), file, configuration);
+      if (data?.version !== 1 || !data.highlights || typeof data.highlights !== "object") throw new Error("Niepoprawny plik zakreśleń: " + configuration.path);
+      if (authorId && (String(data.author?.id) !== authorId || !/^[a-zA-Z0-9-]+$/.test(data.author?.login || ""))) {
+        throw new Error("Niepoprawny autor pliku: " + configuration.path);
+      }
+      return { file, data };
+    }
+    async function refreshPeerLayers(configuration) {
+      const directory = { ...configuration, path: configuration.path + ".users" };
+      const response = await fetch(githubApiUrl(directory), { headers: githubHeaders(configuration), cache: "no-store" });
+      if (!response.ok && response.status !== 404) throw new Error("Nie udało się pobrać listy współpracowników (HTTP " + response.status + ").");
+      const entries = response.status === 404 ? [] : await response.json();
+      if (!Array.isArray(entries)) throw new Error("Ścieżka współpracy nie jest katalogiem.");
+      const layers = [];
+      const legacy = await readLayer(configuration);
+      if (legacy) layers.push({ login: "wspólne", legacy: true, highlights: legacy.data.highlights });
+      for (const entry of entries) {
+        const match = entry.name?.match(/^(\d+)\.json$/);
+        if (entry.type !== "file" || !match || match[1] === configuration.accountId) continue;
+        const peer = await readLayer({ ...configuration, path: collaborationPath(configuration, match[1]) }, match[1]);
+        if (peer) layers.push({ login: peer.data.author.login, highlights: peer.data.highlights });
+      }
+      peerLayers = layers;
+      document.dispatchEvent(new CustomEvent("highlights-sync-change"));
+    }
+    function collaboratorBase(configuration) {
+      return savedValue(collaborationScope(configuration) + ":base", "");
+    }
+    function rememberCollaboratorBase(configuration, sha) {
+      saveValue(collaborationScope(configuration) + ":base", sha || "missing");
+    }
+    async function syncCollaboration({ upload = false, quiet = false } = {}) {
+      const configuration = syncConfiguration();
+      if (configuration.mode !== "collaborate" || !syncIsConfigured(configuration) || syncInProgress) return false;
+      syncInProgress = true;
+      syncButton.disabled = true;
+      try {
+        const account = await authenticatedAccount(configuration);
+        if (account.id !== configuration.accountId) throw new Error("Token należy do innego konta. Zmień ustawienia współpracy.");
+        const ownConfiguration = { ...configuration, path: collaborationPath(configuration) };
+        const version = syncChangeVersion;
+        const own = await readLayer(ownConfiguration, account.id);
+        const sha = own?.file.sha || "missing";
+        if (!syncPending && version === syncChangeVersion) {
+          if (own) {
+            if (collaboratorBase(configuration) !== sha || !["english", "polish"].some(name => Object.keys(highlightStore.snapshot()[name]).length)) {
+              await applyHighlightData(own.data);
+            }
+          } else if (collaboratorBase(configuration) && collaboratorBase(configuration) !== "missing") {
+            throw new Error("Własny plik zniknął z GitHuba. Zachowano lokalną kopię.");
+          }
+          rememberCollaboratorBase(configuration, sha);
+        }
+        let ownConflict = false;
+        if (upload && syncPending) {
+          const base = collaboratorBase(configuration);
+          if ((sha !== "missing" && base !== sha) || (sha === "missing" && base && base !== "missing")) {
+            ownConflict = true;
+          } else {
+            const uploadedVersion = syncChangeVersion;
+            const data = { ...localHighlightData(), author: account };
+            const body = { message: "Zakreślenia: " + account.login, content: encodeBase64(JSON.stringify(data)) };
+            if (own) body.sha = own.file.sha;
+            const response = await fetch(githubApiUrl(ownConfiguration), {
+              method: "PUT", headers: { ...githubHeaders(configuration), "Content-Type": "application/json" }, body: JSON.stringify(body)
+            });
+            if (!response.ok) throw new Error("Zapis zakreśleń nie powiódł się (HTTP " + response.status + "). Zmiany pozostają lokalnie; ponowimy synchronizację.");
+            const result = await response.json();
+            if (!result?.content?.sha) throw new Error("GitHub nie zwrócił identyfikatora zapisanego pliku.");
+            rememberCollaboratorBase(configuration, result.content.sha);
+            if (uploadedVersion === syncChangeVersion) setSyncPending(false);
+          }
+        }
+        await refreshPeerLayers(configuration);
+        lastSyncPull = Date.now();
+        if (ownConflict) throw new Error("Własny plik zmieniono na innym urządzeniu. Zachowano lokalne zmiany bez nadpisywania GitHuba.");
+        setSyncStatus("Współpraca: " + account.login + " • " + formatSyncTime() + (syncPending ? " • zmiany oczekują" : ""));
+        return true;
+      } catch (error) {
+        console.error(error);
+        setSyncStatus(error.message || "Błąd współpracy.", "error");
+        if (!quiet) showToast(error.message || "Błąd współpracy.", "error");
+        return false;
+      } finally {
+        syncInProgress = false;
+        syncButton.disabled = !syncIsConfigured();
+      }
+    }
+    function peerStrokes(name, page) {
+      return peerLayers.flatMap(layer => {
+        const strokes = layer.highlights?.[name]?.[page];
+        return Array.isArray(strokes) ? strokes.filter(stroke => Array.isArray(stroke?.points) && stroke.points.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite)))
+          .map(stroke => ({ ...stroke, peer: true, legacy: layer.legacy, login: layer.login })) : [];
+      });
+    }
+
     async function pullHighlights({ quiet = false } = {}) {
+      if (syncConfiguration().mode === "collaborate") return syncCollaboration({ quiet });
       const configuration = syncConfiguration();
       if (!syncIsConfigured(configuration) || syncInProgress) return false;
       if (syncPending && configuration.mode === "write") {
@@ -817,6 +946,7 @@
 
     async function pushHighlights() {
       clearTimeout(syncTimer);
+      if (syncConfiguration().mode === "collaborate") return syncCollaboration({ upload: true });
       const configuration = syncConfiguration();
       if (!syncIsConfigured(configuration) || configuration.mode !== "write" || syncInProgress || !syncPending) return false;
       syncInProgress = true;
@@ -862,12 +992,12 @@
 
     function highlightDataChanged() {
       const configuration = syncConfiguration();
-      if (!syncIsConfigured(configuration) || configuration.mode !== "write") return;
+      if (!syncIsConfigured(configuration) || configuration.mode === "read") return;
       syncChangeVersion += 1;
       setSyncPending(true);
       clearTimeout(syncTimer);
-      syncTimer = setTimeout(pushHighlights, syncDelay);
-      setSyncStatus("Zmiany zapisano lokalnie. Wysyłka nastąpi po 90 sekundach bez nowych zakreśleń.");
+      syncTimer = setTimeout(pushHighlights, configuration.mode === "collaborate" ? 5_000 : syncDelay);
+      setSyncStatus(configuration.mode === "collaborate" ? "Zmiany zapisano lokalnie. Wysyłka po 5 sekundach." : "Zmiany zapisano lokalnie. Wysyłka nastąpi po 90 sekundach bez nowych zakreśleń.");
     }
 
     function reportHighlightStorageError(error) {
@@ -877,6 +1007,7 @@
     }
 
     highlightStore = await createHighlightStore({
+      ...(syncConfiguration().mode === "collaborate" ? { namespace: collaborationScope(syncConfiguration()) } : {}),
       storage: {
         get length() { return localStorage.length; },
         key: (index) => localStorage.key(index),
@@ -919,7 +1050,7 @@
       syncDialog.showModal();
     }));
     syncButton.addEventListener("click", async () => {
-      if (syncConfiguration().mode === "write" && syncPending) await pushHighlights();
+      if (syncConfiguration().mode !== "read" && syncPending) await pushHighlights();
       else await pullHighlights();
     });
     syncDialog.querySelector(".sync-close").addEventListener("click", () => syncDialog.close());
@@ -929,8 +1060,43 @@
 
     syncForm.addEventListener("submit", async (event) => {
       event.preventDefault();
+      const previous = syncConfiguration();
+      const next = Object.fromEntries(["owner", "repository", "path", "token", "mode"].map(name => [name, syncForm.elements[name].value.trim()]));
+      if (previous.mode === "collaborate" || next.mode === "collaborate") {
+        if (syncInProgress) {
+          setSyncStatus("Najpierw zakończ trwającą synchronizację.", "error");
+          return;
+        }
+        syncInProgress = true;
+        try {
+          if (next.mode === "collaborate") {
+            if (!next.path || next.path.split("/").some(part => !part || part === "." || part === "..") || !next.path.endsWith(".json")) throw new Error("Podaj wspólną ścieżkę pliku JSON.");
+            const account = await authenticatedAccount(next);
+            next.accountId = account.id;
+            next.login = account.login;
+          }
+          if (syncPending || highlightStore.unsaved) {
+            if (previous.mode !== "collaborate" || next.mode !== "collaborate" || collaborationScope(previous) !== collaborationScope(next)) {
+              throw new Error("Najpierw wyślij oczekujące lokalne zmiany. Możesz wymienić token tego samego konta.");
+            }
+            // Permit recovery from an expired/revoked PAT without losing the queue.
+            saveValue("sync:token", next.token);
+            saveValue("sync:login", next.login);
+            updateSyncInterface();
+            syncTimer = setTimeout(pushHighlights, 0);
+            return;
+          }
+          Object.entries(next).forEach(([name, value]) => saveValue("sync:" + (name === "accountId" ? "account-id" : name), value));
+          window.location.reload();
+        } catch (error) {
+          setSyncStatus(error.message, "error");
+        } finally {
+          syncInProgress = false;
+        }
+        return;
+      }
       ["owner", "repository", "path", "token", "mode"].forEach((name) => {
-        saveValue(`sync:${name}`, syncForm.elements[name].value.trim());
+        saveValue(`sync:${name}`, next[name]);
       });
       updateSyncInterface();
       const configuration = syncConfiguration();
@@ -945,12 +1111,18 @@
     });
 
     syncDisable.addEventListener("click", () => {
+      const collaboration = syncConfiguration().mode === "collaborate";
+      if (collaboration && (syncInProgress || syncPending || highlightStore.unsaved)) {
+        setSyncStatus("Najpierw zakończ synchronizację oczekujących zmian.", "error");
+        return;
+      }
       clearTimeout(syncTimer);
       ["owner", "repository", "path", "token", "mode", "pending", "last-uploaded-sha", "last-uploaded-at"].forEach((name) => {
         try { localStorage.removeItem(syncPrefix + name); } catch (_) { /* Bez localStorage formularz nadal można zamknąć. */ }
       });
       setSyncPending(false);
-      updateSyncInterface();
+      if (collaboration) window.location.reload();
+      else updateSyncInterface();
     });
 
     window.addEventListener("online", () => {
@@ -958,7 +1130,8 @@
       else pullHighlights({ quiet: true });
     });
     window.addEventListener("focus", () => {
-      if (!syncPending && Date.now() - lastSyncPull >= syncRefreshInterval) pullHighlights({ quiet: true });
+      if (syncConfiguration().mode === "collaborate") syncCollaboration({ upload: syncPending, quiet: true });
+      else if (!syncPending && Date.now() - lastSyncPull >= syncRefreshInterval) pullHighlights({ quiet: true });
     });
 
     document.querySelectorAll(".document").forEach(async (panel) => {
@@ -1005,14 +1178,14 @@
         context.lineCap = "round";
         context.lineJoin = "round";
 
-        highlights.forEach((stroke) => {
+        [...peerStrokes(name, Number(input.value)), ...highlights].forEach((stroke) => {
           if (!Array.isArray(stroke.points) || !stroke.points.length) return;
           context.beginPath();
           const intensity = highlightIntensities[stroke.tool === "dark" ? "dark" : "light"];
           const darkness = ((intensity - 10) / 90) ** 2;
           const opacity = .2 + darkness * .8;
           const lightness = stroke.tool === "dark" ? 55 - darkness * 32 : 78 - darkness * 43;
-          context.strokeStyle = `hsla(${stroke.tool === "dark" ? 42 : 50}, 100%, ${lightness}%, ${opacity})`;
+          context.strokeStyle = `hsla(${stroke.legacy ? 0 : stroke.peer ? 204 : stroke.tool === "dark" ? 42 : 50}, ${stroke.legacy ? 0 : 100}%, ${lightness}%, ${opacity})`;
           context.lineWidth = Math.max(1, width * .013);
           stroke.points.forEach((point, index) => {
             const x = point[0] * width;
@@ -1025,6 +1198,11 @@
             context.lineTo(point[0] * width + .01, point[1] * height);
           }
           context.stroke();
+          if (stroke.peer && stroke.login) {
+            context.font = `bold ${Math.max(9, width * .012)}px sans-serif`;
+            context.fillStyle = stroke.legacy ? "#555" : "#075985";
+            context.fillText(stroke.login, stroke.points[0][0] * width, Math.max(12, stroke.points[0][1] * height - width * .009));
+          }
         });
       }
 
@@ -1117,7 +1295,7 @@
       highlightLayer.addEventListener("pointerup", finishHighlight);
       highlightLayer.addEventListener("pointercancel", finishHighlight);
       document.addEventListener("highlight-intensity-change", () => drawHighlights());
-      document.addEventListener("highlights-sync-change", () => drawHighlights());
+      document.addEventListener("highlights-sync-change", () => drawHighlights([...getHighlights(Number(input.value)), ...(activeStroke ? [activeStroke] : [])]));
       document.addEventListener("highlight-read-only-change", (event) => {
         if (event.detail.readOnly) setHighlightTool(undefined);
       });
@@ -1344,12 +1522,15 @@
       showToast("Wczytano udostępnioną synchronizację w trybie tylko do odczytu.", "success", 6_000);
     }
     if (syncIsConfigured()) {
-      if (syncPending && syncConfiguration().mode === "write") syncTimer = setTimeout(pushHighlights, 5_000);
+      if (syncPending && syncConfiguration().mode !== "read") syncTimer = setTimeout(pushHighlights, 5_000);
       else pullHighlights({ quiet: true });
     }
     setInterval(() => {
       if (!syncPending && document.visibilityState === "visible") pullHighlights({ quiet: true });
     }, syncRefreshInterval);
+    setInterval(() => {
+      if (syncConfiguration().mode === "collaborate" && document.visibilityState === "visible") syncCollaboration({ upload: syncPending, quiet: true });
+    }, 20_000);
   </script>
 </body>
 </html>
