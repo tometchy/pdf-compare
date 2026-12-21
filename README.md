@@ -38,8 +38,10 @@ yellow; the other account's strokes appear blue and are labelled with its login.
 The eraser affects only your own strokes. Local databases are isolated by book,
 repository, path and account. The old single-person database is not migrated or
 deleted. Both users must switch to the new mode to avoid continuing to edit the
-old shared file. Remote layers are refreshed every 20 seconds while visible; own
-edits upload after 5 seconds of inactivity or during the next refresh. Toasts
+old shared file. Remote layers are refreshed every 20 seconds while visible, independently of
+uploads. In both write modes, own edits upload only after 90 seconds of
+inactivity (restarted by every edit and preserved across reloads), or immediately
+when the user clicks the synchronization button. Toasts
 confirm uploads only after GitHub acknowledges the write, show errors even
 during background synchronization, and announce new remote changes without
 repeating unchanged refreshes or identical background failures. GitHub is

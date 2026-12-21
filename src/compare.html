@@ -479,7 +479,7 @@
         <h2>Synchronizacja zakreśleń</h2>
         <button class="sync-close" type="button" aria-label="Zamknij">×</button>
       </div>
-      <p class="sync-description">Zakreślenia są zapisywane lokalnie w bazie przeglądarki i synchronizowane z plikiem JSON w osobnym repozytorium GitHub. Automatyczna wysyłka następuje po 90 sekundach bez zmian w trybie jednej osoby lub po 5 sekundach we współpracy. Współpraca odświeża zakreślenia także co 20 sekund. Link z parametrem <code>?token=TOKEN</code> zapisuje token na urządzeniu odbiorcy, włącza tryb tylko do odczytu i natychmiast usuwa token z paska adresu. Opcjonalne parametry to <code>owner</code>, <code>repository</code> i <code>path</code>.</p>
+      <p class="sync-description">Zakreślenia są zapisywane lokalnie w bazie przeglądarki i synchronizowane z plikiem JSON w osobnym repozytorium GitHub. Automatyczna wysyłka następuje w każdym trybie zapisu po 90 sekundach bez nowych zakreśleń lub natychmiast po kliknięciu przycisku synchronizacji. We współpracy zakreślenia innych osób są pobierane co 20 sekund, niezależnie od wysyłki własnych zmian. Link z parametrem <code>?token=TOKEN</code> zapisuje token na urządzeniu odbiorcy, włącza tryb tylko do odczytu i natychmiast usuwa token z paska adresu. Opcjonalne parametry to <code>owner</code>, <code>repository</code> i <code>path</code>.</p>
       <fieldset class="sync-section">
         <legend>Intensywność zakreślaczy</legend>
         <div class="intensity-row"><label>Jasny marker</label><span>Jaśniej</span><input class="highlight-intensity" data-marker="light" type="range" min="10" max="100" step="5" aria-label="Intensywność jasnego zakreślacza"><span>Ciemniej</span></div>
@@ -533,12 +533,17 @@
     let syncTimer;
     let syncInProgress = false;
     let syncPending = savedValue("sync:pending", "false") === "true";
+    // Preserve the inactivity deadline across reloads. An older installation
+    // without a timestamp starts a fresh delay rather than uploading early.
+    let lastLocalChangeAt = Number(savedValue("sync:last-change-at", "0"));
+    if (!Number.isFinite(lastLocalChangeAt) || lastLocalChangeAt < 0 || lastLocalChangeAt > Date.now()) lastLocalChangeAt = 0;
     let syncChangeVersion = 0;
     let lastSyncPull = 0;
     let highlightStore;
     let peerLayers = [];
     let collaborationConnected = false;
     let lastCollaborationError = "";
+    let lastCollaborationUploadError = "";
     setSyncPending(syncPending);
 
     function warnBeforeUnload(event) {
@@ -549,8 +554,30 @@
 
     function setSyncPending(pending) {
       syncPending = pending;
+      if (pending) {
+        if (!lastLocalChangeAt) lastLocalChangeAt = Date.now();
+        saveValue("sync:last-change-at", String(lastLocalChangeAt));
+      } else {
+        lastLocalChangeAt = 0;
+        saveValue("sync:last-change-at", "");
+        clearTimeout(syncTimer);
+        syncTimer = undefined;
+      }
       saveValue("sync:pending", String(pending));
       updateUnloadProtection();
+    }
+
+    function uploadIsDue() {
+      return syncPending && Date.now() - lastLocalChangeAt >= syncDelay;
+    }
+
+    function scheduleSyncUpload(minimumDelay = 0) {
+      clearTimeout(syncTimer);
+      syncTimer = undefined;
+      const configuration = syncConfiguration();
+      if (!syncPending || !syncIsConfigured(configuration) || configuration.mode === "read") return;
+      const remaining = lastLocalChangeAt + syncDelay - Date.now();
+      syncTimer = setTimeout(pushHighlights, Math.max(minimumDelay, remaining, 0));
     }
 
     function updateUnloadProtection() {
@@ -847,16 +874,15 @@
     function rememberCollaboratorBase(configuration, sha) {
       saveValue(collaborationScope(configuration) + ":base", sha || "missing");
     }
-    async function syncCollaboration({ upload = false, quiet = false } = {}) {
+    async function syncCollaboration({ upload = false, manual = false, quiet = false } = {}) {
       const configuration = syncConfiguration();
       if (configuration.mode !== "collaborate" || !syncIsConfigured(configuration) || syncInProgress) return false;
       syncInProgress = true;
       syncButton.disabled = true;
-      const sending = upload && syncPending;
-      if (!quiet || (sending && !lastCollaborationError)) {
-        const message = sending ? "Wysyłanie zakreśleń do GitHuba…" : "Pobieranie zakreśleń z GitHuba…";
-        setSyncStatus(message, "working");
-        showToast(sending ? "Rozpoczęto wysyłanie zakreśleń do GitHuba." : "Rozpoczęto pobieranie zakreśleń z GitHuba.");
+      const sending = upload && syncPending && (manual || uploadIsDue());
+      if (!quiet && !sending) {
+        setSyncStatus("Pobieranie zakreśleń z GitHuba…", "working");
+        showToast("Rozpoczęto pobieranie zakreśleń z GitHuba.");
       }
       let uploaded = false;
       let refreshedOwn = false;
@@ -881,11 +907,17 @@
           rememberCollaboratorBase(configuration, sha);
         }
         let ownConflict = false;
-        if (upload && syncPending) {
+        // An automatic attempt can become premature while the asynchronous
+        // account/file lookup is in flight: a new stroke restarts the delay.
+        if (sending && syncPending && (manual || uploadIsDue())) {
           const base = collaboratorBase(configuration);
           if ((sha !== "missing" && base !== sha) || (sha === "missing" && base && base !== "missing")) {
             ownConflict = true;
           } else {
+            if (!quiet || !lastCollaborationUploadError) {
+              setSyncStatus("Wysyłanie zakreśleń do GitHuba…", "working");
+              showToast("Rozpoczęto wysyłanie zakreśleń do GitHuba.");
+            }
             const uploadedVersion = syncChangeVersion;
             const data = { ...localHighlightData(), author: account };
             const body = { message: "Zakreślenia: " + account.login, content: encodeBase64(JSON.stringify(data)) };
@@ -903,6 +935,7 @@
             if (!result?.content?.sha) throw new Error("GitHub nie zwrócił identyfikatora zapisanego pliku.");
             rememberCollaboratorBase(configuration, result.content.sha);
             uploaded = true;
+            lastCollaborationUploadError = "";
             if (uploadedVersion === syncChangeVersion) {
               setSyncPending(false);
               setSyncStatus("Wysłano własne zakreślenia: " + formatSyncTime() + ". Odświeżanie współpracy…", "working");
@@ -916,7 +949,10 @@
         const peersChanged = await refreshPeerLayers(configuration, Boolean(own) || uploaded);
         lastSyncPull = Date.now();
         if (ownConflict) throw new Error("Własny plik zmieniono na innym urządzeniu. Zachowano lokalne zmiany bez nadpisywania GitHuba.");
-        setSyncStatus("Współpraca: " + account.login + " • " + formatSyncTime() + (syncPending ? " • zmiany oczekują" : ""));
+        // A successful download does not resolve a failed write: keep the
+        // upload error visible until GitHub actually acknowledges the changes.
+        if (syncPending && lastCollaborationUploadError) setSyncStatus(lastCollaborationUploadError, "error");
+        else setSyncStatus("Współpraca: " + account.login + " • " + formatSyncTime() + (syncPending ? " • zmiany oczekują" : ""));
         if (!uploaded && (!quiet || !collaborationConnected || lastCollaborationError || peersChanged || refreshedOwn)) {
           showToast(syncPending ? "Odświeżono współpracę. Własne zmiany czekają na wysłanie." :
             "Zakończono pobieranie. Zakreślenia współpracy są aktualne.", syncPending ? "warning" : "success", 6_000);
@@ -932,8 +968,11 @@
         setSyncStatus(message, "error");
         // Background polling must surface failures, but repeating the same
         // alert every 20 seconds is not useful. Manual runs always report it.
-        if (!quiet || lastCollaborationError !== message) showToast(message, "error", 8_000);
-        lastCollaborationError = message;
+        const writeFailed = sending && !uploaded;
+        const previousError = writeFailed ? lastCollaborationUploadError : lastCollaborationError;
+        if (!quiet || previousError !== message) showToast(message, "error", 8_000);
+        if (writeFailed) lastCollaborationUploadError = message;
+        else lastCollaborationError = message;
         return false;
       } finally {
         syncInProgress = false;
@@ -999,17 +1038,40 @@
       }
     }
 
-    async function pushHighlights() {
-      clearTimeout(syncTimer);
-      if (syncConfiguration().mode === "collaborate") return syncCollaboration({ upload: true });
+    // All write triggers share this gate. Only the explicit sync button
+    // can bypass the 90-second deadline; polling never calls this as manual.
+    async function pushHighlights({ manual = false } = {}) {
       const configuration = syncConfiguration();
-      if (!syncIsConfigured(configuration) || configuration.mode !== "write" || syncInProgress || !syncPending) return false;
+      if (!syncIsConfigured(configuration) || configuration.mode === "read" || !syncPending) return false;
+      if (!manual && !uploadIsDue()) {
+        scheduleSyncUpload();
+        return false;
+      }
+      if (syncInProgress) {
+        scheduleSyncUpload(1_000);
+        return false;
+      }
+      clearTimeout(syncTimer);
+      syncTimer = undefined;
+      let completed = false;
+      try {
+        completed = configuration.mode === "collaborate" ?
+          await syncCollaboration({ upload: true, manual, quiet: !manual }) :
+          await pushSingleHighlights(configuration, manual);
+        return completed;
+      } finally {
+        if (syncPending) scheduleSyncUpload(completed ? 0 : configuration.mode === "collaborate" ? 20_000 : syncDelay);
+      }
+    }
+
+    async function pushSingleHighlights(configuration, manual) {
       syncInProgress = true;
       syncButton.disabled = true;
-      setSyncStatus("Wysyłanie zakreśleń do GitHuba…");
-      showToast("Rozpoczęto wysyłanie zakreśleń do GitHuba.");
       try {
         const existing = await githubFile(configuration);
+        if (!manual && !uploadIsDue()) return true; // A new edit reset the deadline.
+        setSyncStatus("Wysyłanie zakreśleń do GitHuba…", "working");
+        showToast("Rozpoczęto wysyłanie zakreśleń do GitHuba.");
         const uploadedVersion = syncChangeVersion;
         const uploadData = localHighlightData();
         const body = {
@@ -1029,7 +1091,6 @@
           setSyncStatus(`Wysłano zakreślenia: ${formatSyncTime()}.`);
           showToast("Zakończono wysyłanie. Zakreślenia zostały zapisane na GitHubie.", "success", 6_000);
         } else {
-          syncTimer = setTimeout(pushHighlights, syncDelay);
           setSyncStatus("Wysłano wcześniejsze zmiany. Nowsze zakreślenia nadal czekają na wysłanie.");
           showToast("Zakończono wysyłanie wcześniejszych zmian. Nowsze lokalne zakreślenia pozostają bezpieczne i zostaną wysłane później.", "warning", 7_000);
         }
@@ -1049,10 +1110,10 @@
       const configuration = syncConfiguration();
       if (!syncIsConfigured(configuration) || configuration.mode === "read") return;
       syncChangeVersion += 1;
+      lastLocalChangeAt = Date.now();
       setSyncPending(true);
-      clearTimeout(syncTimer);
-      syncTimer = setTimeout(pushHighlights, configuration.mode === "collaborate" ? 5_000 : syncDelay);
-      setSyncStatus(configuration.mode === "collaborate" ? "Zmiany zapisano lokalnie. Wysyłka po 5 sekundach." : "Zmiany zapisano lokalnie. Wysyłka nastąpi po 90 sekundach bez nowych zakreśleń.");
+      scheduleSyncUpload();
+      setSyncStatus("Zmiany zapisano lokalnie. Wysyłka nastąpi po 90 sekundach bez nowych zakreśleń lub po kliknięciu synchronizacji.");
     }
 
     function reportHighlightStorageError(error) {
@@ -1105,7 +1166,7 @@
       syncDialog.showModal();
     }));
     syncButton.addEventListener("click", async () => {
-      if (syncConfiguration().mode !== "read" && syncPending) await pushHighlights();
+      if (syncConfiguration().mode !== "read" && syncPending) await pushHighlights({ manual: true });
       else await pullHighlights();
     });
     syncDialog.querySelector(".sync-close").addEventListener("click", () => syncDialog.close());
@@ -1138,7 +1199,7 @@
             saveValue("sync:token", next.token);
             saveValue("sync:login", next.login);
             updateSyncInterface();
-            syncTimer = setTimeout(pushHighlights, 0);
+            scheduleSyncUpload();
             return;
           }
           Object.entries(next).forEach(([name, value]) => saveValue("sync:" + (name === "accountId" ? "account-id" : name), value));
@@ -1160,7 +1221,8 @@
         const hasLocalHighlights = ["english", "polish"].some((name) => Object.keys(localHighlightData().highlights[name]).length);
         if (hasLocalHighlights) {
           setSyncPending(true);
-          await pushHighlights();
+          scheduleSyncUpload();
+          setSyncStatus("Lokalne zakreślenia czekają na wysłanie po 90 sekundach lub po kliknięciu synchronizacji.");
         }
       }
     });
@@ -1172,7 +1234,7 @@
         return;
       }
       clearTimeout(syncTimer);
-      ["owner", "repository", "path", "token", "mode", "pending", "last-uploaded-sha", "last-uploaded-at"].forEach((name) => {
+      ["owner", "repository", "path", "token", "mode", "pending", "last-change-at", "last-uploaded-sha", "last-uploaded-at"].forEach((name) => {
         try { localStorage.removeItem(syncPrefix + name); } catch (_) { /* Bez localStorage formularz nadal można zamknąć. */ }
       });
       setSyncPending(false);
@@ -1181,11 +1243,16 @@
     });
 
     window.addEventListener("online", () => {
-      if (syncPending) pushHighlights();
-      else pullHighlights({ quiet: true });
+      if (syncPending) {
+        if (uploadIsDue()) pushHighlights();
+        else {
+          scheduleSyncUpload();
+          if (syncConfiguration().mode === "collaborate") syncCollaboration({ quiet: true });
+        }
+      } else pullHighlights({ quiet: true });
     });
     window.addEventListener("focus", () => {
-      if (syncConfiguration().mode === "collaborate") syncCollaboration({ upload: syncPending, quiet: true });
+      if (syncConfiguration().mode === "collaborate") syncCollaboration({ quiet: true });
       else if (!syncPending && Date.now() - lastSyncPull >= syncRefreshInterval) pullHighlights({ quiet: true });
     });
 
@@ -1577,14 +1644,14 @@
       showToast("Wczytano udostępnioną synchronizację w trybie tylko do odczytu.", "success", 6_000);
     }
     if (syncIsConfigured()) {
-      if (syncPending && syncConfiguration().mode !== "read") syncTimer = setTimeout(pushHighlights, 5_000);
+      if (syncPending && syncConfiguration().mode !== "read") scheduleSyncUpload();
       else pullHighlights({ quiet: true });
     }
     setInterval(() => {
       if (syncConfiguration().mode !== "collaborate" && !syncPending && document.visibilityState === "visible") pullHighlights({ quiet: true });
     }, syncRefreshInterval);
     setInterval(() => {
-      if (syncConfiguration().mode === "collaborate" && document.visibilityState === "visible") syncCollaboration({ upload: syncPending, quiet: true });
+      if (syncConfiguration().mode === "collaborate" && document.visibilityState === "visible") syncCollaboration({ quiet: true });
     }, 20_000);
   </script>
 </body>
