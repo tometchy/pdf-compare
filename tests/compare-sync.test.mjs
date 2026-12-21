@@ -28,6 +28,7 @@ const configuration = {
 class MockElement {
   listeners = new Map();
   children = new Map();
+  appended = [];
   dataset = {};
   elements = {};
   classList = { toggle() {}, remove() {}, contains() { return false; } };
@@ -57,7 +58,7 @@ class MockElement {
 
   querySelectorAll() { return []; }
   setAttribute() {}
-  append() {}
+  append(child) { this.appended.push(child); }
   remove() {}
   close() {}
   showModal() {}
@@ -84,6 +85,8 @@ async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()
   };
   const document = new MockElement();
   document.createElement = () => new MockElement();
+  const settingsToggle = new MockElement();
+  document.querySelectorAll = selector => selector === ".sync-settings-toggle" ? [settingsToggle] : [];
   document.visibilityState = "visible";
   const form = document.querySelector("#sync-form");
   for (const name of ["owner", "repository", "path", "token", "mode"]) {
@@ -95,6 +98,8 @@ async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()
   const requests = [];
   const replies = [...initialReplies];
   let timerId = 0;
+  const timers = new Map();
+  const intervals = new Map();
   const context = createContext({
     document,
     window,
@@ -110,15 +115,15 @@ async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()
       constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
     },
     console: { error() {} },
-    setTimeout: () => ++timerId,
-    clearTimeout() {},
-    setInterval() {},
+    setTimeout: (callback, delay) => { const id = ++timerId; timers.set(id, {callback, delay}); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(callback, delay) { intervals.set(delay, callback); },
     fetch: async (url, options = {}) => {
       requests.push({ url, ...options });
       const next = replies.shift();
       // No real requests are made; an absent remote file is the default.
       if (next instanceof Error) throw next;
-      return next ?? response(404);
+      return next ?? (url === "https://api.github.com/repos/test-owner/test-highlights" ? response(200, { name: "test-highlights" }) : response(404));
     }
   });
   await runInContext(`(async () => { ${applicationScript}
@@ -127,7 +132,8 @@ async function createApp(initialStorage = {}, databaseFactory = new IDBFactory()
   // Finish the optional startup pull, without advancing any autosync timers.
   await new Promise(setImmediate);
   return {
-    context, storage, document, window, requests, replies,
+    context, storage, document, window, requests, replies, settingsToggle, timers, intervals,
+    toasts() { return document.querySelector("#toast-container").appended.map(element => ({kind: element.dataset.kind, message: element.textContent})); },
     unload() {
       const event = {
         type: "beforeunload",
@@ -410,4 +416,158 @@ test("collaboration permits replacing an expired PAT for the same account with p
   await form.emit("submit", {preventDefault() {}});
   assert.equal(app.storage.getItem(prefix + "sync:token"), "replacement-token");
   expectWarning(app, true);
+});
+
+const aliceAccount = {id: 123, login: "alice"};
+const collaborationConfiguration = {...configuration, [prefix + "sync:mode"]: "collaborate", [prefix + "sync:account-id"]: "123", [prefix + "sync:login"]: "alice"};
+const emptyCollaborationReplies = () => [response(200, aliceAccount), response(404), response(404), response(404), response(200, {name: "test-highlights"})];
+
+function ownCollaborationLayer(sha = "alice-sha", highlights = {english: {}, polish: {}}) {
+  return response(200, {type: "file", sha, encoding: "base64", content: btoa(JSON.stringify({version: 1, author: {id: "123", login: "alice"}, highlights}))});
+}
+
+test("collaboration upload visibly starts and confirms GitHub persistence even during background polling", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  await addHighlight(app);
+  const upload = deferred();
+  const initialToastCount = app.toasts().length;
+  app.replies.push(response(200, aliceAccount), response(404), upload.promise, response(404), response(404));
+  const pending = app.context.syncCollaboration({upload: true, quiet: true});
+  await new Promise(setImmediate);
+  assert.equal(app.requests.at(-1).method, "PUT");
+  assert.deepEqual(app.toasts().slice(initialToastCount).map(t => t.kind), ["info"]);
+  assert.match(app.toasts().at(-1).message, /Rozpoczęto wysyłanie/);
+  expectWarning(app, true);
+  upload.resolve(response(200, {content: {sha: "alice-sha"}}));
+  assert.equal(await pending, true);
+  assert.deepEqual(app.toasts().slice(initialToastCount).map(t => t.kind), ["info", "success"]);
+  assert.match(app.toasts().at(-1).message, /zostały zapisane na GitHubie/);
+  expectWarning(app, false);
+  assert.equal(app.document.querySelector("#sync-button").dataset.state, "synced");
+});
+
+test("explicit collaboration refresh shows start and success, unchanged periodic refreshes are silent", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  assert.equal(app.toasts().at(-1).kind, "success", "initial connection is visible");
+  const count = app.toasts().length;
+  app.replies.push(...emptyCollaborationReplies());
+  assert.equal(await app.context.syncCollaboration({quiet: true}), true);
+  assert.equal(app.toasts().length, count);
+  app.replies.push(...emptyCollaborationReplies());
+  await app.document.querySelector("#sync-button").emit("click");
+  assert.deepEqual(app.toasts().slice(count).map(t => t.kind), ["info", "success"]);
+  assert.match(app.toasts().at(-1).message, /Zakreślenia współpracy są aktualne/);
+});
+
+test("quiet collaboration refresh notifies about changed peer layers only once per revision", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  const peer = (sha) => response(200, {type: "file", sha, encoding: "base64", content: btoa(JSON.stringify({version: 1, author: {id: "456", login: "bob"}, highlights: {english: {}, polish: {1: [{tool: "light", points: [[0.1, 0.2]]}]}}}))});
+  const refresh = (sha) => [response(200, aliceAccount), response(404), response(200, [{type: "file", name: "456.json"}]), response(404), peer(sha)];
+  const count = app.toasts().length;
+  app.replies.push(...refresh("peer-1"));
+  assert.equal(await app.context.syncCollaboration({quiet: true}), true);
+  assert.equal(app.context.peerStrokes("polish", 1).length, 1);
+  assert.equal(app.toasts().length, count + 1);
+  app.replies.push(...refresh("peer-1"));
+  assert.equal(await app.context.syncCollaboration({quiet: true}), true);
+  assert.equal(app.toasts().length, count + 1);
+  app.replies.push(...refresh("peer-2"));
+  assert.equal(await app.context.syncCollaboration({quiet: true}), true);
+  assert.equal(app.toasts().length, count + 2);
+});
+
+test("an unchanged empty own layer does not generate repeated success toasts", async () => {
+  const refresh = () => [response(200, aliceAccount), ownCollaborationLayer(), response(404), response(404)];
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), refresh());
+  const count = app.toasts().length;
+  app.replies.push(...refresh());
+  assert.equal(await app.context.syncCollaboration({quiet: true}), true);
+  assert.equal(app.toasts().length, count);
+});
+
+test("a background upload failure is visible, survives opening settings, and does not spam repeated alerts", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  await addHighlight(app);
+  app.replies.push(response(200, aliceAccount), response(404), response(403));
+  assert.equal(await app.context.syncCollaboration({upload: true, quiet: true}), false);
+  assert.equal(app.toasts().at(-1).kind, "error");
+  assert.match(app.toasts().at(-1).message, /HTTP 403.*Contents: Read and write/);
+  const button = app.document.querySelector("#sync-button");
+  const status = app.document.querySelector("#sync-status");
+  assert.equal(button.dataset.state, "error");
+  const message = status.textContent;
+  await app.settingsToggle.emit("click");
+  assert.equal(button.dataset.state, "error");
+  assert.equal(status.textContent, message);
+  assert.equal(button.title, message);
+  const count = app.toasts().length;
+  app.replies.push(response(200, aliceAccount), response(404), response(403));
+  assert.equal(await app.context.syncCollaboration({upload: true, quiet: true}), false);
+  assert.equal(app.toasts().length, count);
+  expectWarning(app, true);
+  app.replies.push(response(200, aliceAccount), response(404), response(200, {content: {sha: "alice-sha"}}), response(404), response(404));
+  assert.equal(await app.context.syncCollaboration({upload: true, quiet: true}), true);
+  assert.equal(app.toasts().at(-1).kind, "success");
+  assert.equal(button.dataset.state, "synced");
+  expectWarning(app, false);
+});
+
+test("collaboration does not report success when all paths and the repository itself are inaccessible", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), [response(200, aliceAccount), response(404), response(404), response(404), response(404)]);
+  const status = app.document.querySelector("#sync-status");
+  assert.equal(app.document.querySelector("#sync-button").dataset.state, "error");
+  assert.match(status.textContent, /repozytorium.*HTTP 404/);
+  assert.equal(app.toasts().at(-1).kind, "error");
+  assert.equal(app.requests.at(-1).url, "https://api.github.com/repos/test-owner/test-highlights");
+  assert.equal(app.toasts().some(t => t.kind === "success"), false);
+});
+
+test("successful upload is reported separately from failed peer download", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  await addHighlight(app);
+  const count = app.toasts().length;
+  app.replies.push(response(200, aliceAccount), response(404), response(200, {content: {sha: "alice-sha"}}), response(500));
+  assert.equal(await app.context.pushHighlights(), false);
+  assert.deepEqual(app.toasts().slice(count).map(t => t.kind), ["info", "success", "error"]);
+  assert.match(app.toasts().at(-1).message, /listy współpracowników.*HTTP 500/);
+  expectWarning(app, false);
+});
+
+test("edits during a collaboration upload stay pending and get a warning rather than a false complete confirmation", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  await addHighlight(app);
+  const upload = deferred();
+  const count = app.toasts().length;
+  app.replies.push(response(200, aliceAccount), response(404), upload.promise, response(404), response(404));
+  const pushing = app.context.pushHighlights();
+  await new Promise(setImmediate);
+  await addHighlight(app);
+  upload.resolve(response(200, {content: {sha: "earlier-sha"}}));
+  assert.equal(await pushing, true);
+  assert.deepEqual(app.toasts().slice(count).map(t => t.kind), ["info", "warning"]);
+  assert.match(app.toasts().at(-1).message, /Nowsze zakreślenia/);
+  expectWarning(app, true);
+  assert.equal(app.document.querySelector("#sync-button").dataset.state, "pending");
+  app.replies.push(response(200, aliceAccount), ownCollaborationLayer("earlier-sha"), response(200, {content: {sha: "latest-sha"}}), response(404), response(404));
+  assert.equal(await app.context.pushHighlights(), true);
+  expectWarning(app, false);
+});
+
+test("the actual five-second collaboration autosave timer uploads pending changes and announces completion", async () => {
+  const app = await createApp(collaborationConfiguration, new IDBFactory(), emptyCollaborationReplies());
+  await addHighlight(app);
+  const autosave = [...app.timers.values()].find(t => t.delay === 5_000 && t.callback === app.context.pushHighlights);
+  assert.ok(autosave, "collaboration must schedule pushHighlights after five seconds");
+  app.replies.push(response(200, aliceAccount), response(404), response(200, {content: {sha: "alice-sha"}}), response(404), response(404));
+  const count = app.toasts().length;
+  assert.equal(await autosave.callback(), true);
+  assert.equal(app.requests.filter(r => r.method === "PUT").length, 1);
+  assert.deepEqual(app.toasts().slice(count).map(t => t.kind), ["info", "success"]);
+  expectWarning(app, false);
+  app.replies.push(response(200, aliceAccount), ownCollaborationLayer("alice-sha"), response(404), response(404));
+  const afterUpload = app.toasts().length;
+  assert.ok(app.intervals.has(20_000));
+  app.intervals.get(20_000)();
+  await new Promise(setImmediate);
+  assert.equal(app.toasts().length, afterUpload, "unchanged periodic refreshes should be silent");
 });

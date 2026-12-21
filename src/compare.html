@@ -479,7 +479,7 @@
         <h2>Synchronizacja zakreśleń</h2>
         <button class="sync-close" type="button" aria-label="Zamknij">×</button>
       </div>
-      <p class="sync-description">Zakreślenia są zapisywane lokalnie w bazie przeglądarki i synchronizowane z plikiem JSON w osobnym repozytorium GitHub. Automatyczny zapis następuje po 90 sekundach bez nowych zmian, aby ograniczyć liczbę commitów. Link z parametrem <code>?token=TOKEN</code> zapisuje token na urządzeniu odbiorcy, włącza tryb tylko do odczytu i natychmiast usuwa token z paska adresu. Opcjonalne parametry to <code>owner</code>, <code>repository</code> i <code>path</code>.</p>
+      <p class="sync-description">Zakreślenia są zapisywane lokalnie w bazie przeglądarki i synchronizowane z plikiem JSON w osobnym repozytorium GitHub. Automatyczna wysyłka następuje po 90 sekundach bez zmian w trybie jednej osoby lub po 5 sekundach we współpracy. Współpraca odświeża zakreślenia także co 20 sekund. Link z parametrem <code>?token=TOKEN</code> zapisuje token na urządzeniu odbiorcy, włącza tryb tylko do odczytu i natychmiast usuwa token z paska adresu. Opcjonalne parametry to <code>owner</code>, <code>repository</code> i <code>path</code>.</p>
       <fieldset class="sync-section">
         <legend>Intensywność zakreślaczy</legend>
         <div class="intensity-row"><label>Jasny marker</label><span>Jaśniej</span><input class="highlight-intensity" data-marker="light" type="range" min="10" max="100" step="5" aria-label="Intensywność jasnego zakreślacza"><span>Ciemniej</span></div>
@@ -537,6 +537,8 @@
     let lastSyncPull = 0;
     let highlightStore;
     let peerLayers = [];
+    let collaborationConnected = false;
+    let lastCollaborationError = "";
     setSyncPending(syncPending);
 
     function warnBeforeUnload(event) {
@@ -614,8 +616,9 @@
     function setSyncStatus(message, kind = "") {
       syncStatus.textContent = message;
       syncStatus.dataset.kind = kind;
+      syncButton.title = message;
       if (kind === "error") syncButton.dataset.state = "error";
-      else if (syncPending) syncButton.dataset.state = "pending";
+      else if (syncPending || kind === "working") syncButton.dataset.state = "pending";
       else if (syncIsConfigured()) syncButton.dataset.state = "synced";
       else delete syncButton.dataset.state;
     }
@@ -643,7 +646,7 @@
       document.dispatchEvent(new CustomEvent("highlight-read-only-change", { detail: { readOnly } }));
     }
 
-    function updateSyncInterface() {
+    function updateSyncInterface({ preserveStatus = false } = {}) {
       const configuration = syncConfiguration();
       syncForm.elements.owner.value = configuration.owner;
       syncForm.elements.repository.value = configuration.repository;
@@ -653,14 +656,20 @@
       syncButton.disabled = !syncIsConfigured(configuration) || syncInProgress;
       syncDisable.disabled = !syncIsConfigured(configuration);
       setReadOnlyMode(syncIsConfigured(configuration) && configuration.mode === "read");
+      if (preserveStatus) return;
       if (!syncIsConfigured(configuration)) setSyncStatus("Synchronizacja nie jest jeszcze skonfigurowana.");
       else if (syncPending && configuration.mode !== "read") setSyncStatus("Lokalne zmiany czekają na wysłanie.");
-      else setSyncStatus(configuration.mode === "collaborate" ? `Współpraca: ${configuration.login}` : configuration.mode === "read" ? "Połączono w trybie tylko do odczytu." : "Synchronizacja jest skonfigurowana.");
+      else if (configuration.mode === "collaborate") setSyncStatus("Nawiązywanie współpracy: " + configuration.login + "…", "working");
+      else setSyncStatus(configuration.mode === "read" ? "Połączono w trybie tylko do odczytu." : "Synchronizacja jest skonfigurowana.");
+    }
+
+    function githubRepositoryUrl(configuration) {
+      return `https://api.github.com/repos/${encodeURIComponent(configuration.owner)}/${encodeURIComponent(configuration.repository)}`;
     }
 
     function githubApiUrl(configuration) {
       const encodedPath = configuration.path.split("/").map(encodeURIComponent).join("/");
-      return `https://api.github.com/repos/${encodeURIComponent(configuration.owner)}/${encodeURIComponent(configuration.repository)}/contents/${encodedPath}`;
+      return githubRepositoryUrl(configuration) + "/contents/" + encodedPath;
     }
 
     function githubHeaders(configuration) {
@@ -804,7 +813,7 @@
       }
       return { file, data };
     }
-    async function refreshPeerLayers(configuration) {
+    async function refreshPeerLayers(configuration, hasOwnFile) {
       const directory = { ...configuration, path: configuration.path + ".users" };
       const response = await fetch(githubApiUrl(directory), { headers: githubHeaders(configuration), cache: "no-store" });
       if (!response.ok && response.status !== 404) throw new Error("Nie udało się pobrać listy współpracowników (HTTP " + response.status + ").");
@@ -812,15 +821,25 @@
       if (!Array.isArray(entries)) throw new Error("Ścieżka współpracy nie jest katalogiem.");
       const layers = [];
       const legacy = await readLayer(configuration);
-      if (legacy) layers.push({ login: "wspólne", legacy: true, highlights: legacy.data.highlights });
+      if (legacy) layers.push({ key: "legacy", sha: legacy.file.sha, login: "wspólne", legacy: true, highlights: legacy.data.highlights });
+      // Contents API uses 404 for both missing files and repositories the PAT
+      // cannot access. An entirely empty remote must not look like a connection
+      // success without checking that the repository is actually accessible.
+      if (!hasOwnFile && !legacy && response.status === 404) {
+        const repository = await fetch(githubRepositoryUrl(configuration), { headers: githubHeaders(configuration), cache: "no-store" });
+        if (!repository.ok) throw new Error("Nie można uzyskać dostępu do repozytorium (HTTP " + repository.status + "). Sprawdź nazwę repozytorium i uprawnienia tokenu GitHub.");
+      }
       for (const entry of entries) {
         const match = entry.name?.match(/^(\d+)\.json$/);
         if (entry.type !== "file" || !match || match[1] === configuration.accountId) continue;
         const peer = await readLayer({ ...configuration, path: collaborationPath(configuration, match[1]) }, match[1]);
-        if (peer) layers.push({ login: peer.data.author.login, highlights: peer.data.highlights });
+        if (peer) layers.push({ key: match[1], sha: peer.file.sha, login: peer.data.author.login, highlights: peer.data.highlights });
       }
+      const signature = (items) => JSON.stringify(items.map(layer => [layer.key, layer.sha]).sort());
+      const changed = signature(peerLayers) !== signature(layers);
       peerLayers = layers;
       document.dispatchEvent(new CustomEvent("highlights-sync-change"));
+      return changed;
     }
     function collaboratorBase(configuration) {
       return savedValue(collaborationScope(configuration) + ":base", "");
@@ -833,6 +852,14 @@
       if (configuration.mode !== "collaborate" || !syncIsConfigured(configuration) || syncInProgress) return false;
       syncInProgress = true;
       syncButton.disabled = true;
+      const sending = upload && syncPending;
+      if (!quiet || (sending && !lastCollaborationError)) {
+        const message = sending ? "Wysyłanie zakreśleń do GitHuba…" : "Pobieranie zakreśleń z GitHuba…";
+        setSyncStatus(message, "working");
+        showToast(sending ? "Rozpoczęto wysyłanie zakreśleń do GitHuba." : "Rozpoczęto pobieranie zakreśleń z GitHuba.");
+      }
+      let uploaded = false;
+      let refreshedOwn = false;
       try {
         const account = await authenticatedAccount(configuration);
         if (account.id !== configuration.accountId) throw new Error("Token należy do innego konta. Zmień ustawienia współpracy.");
@@ -842,8 +869,11 @@
         const sha = own?.file.sha || "missing";
         if (!syncPending && version === syncChangeVersion) {
           if (own) {
-            if (collaboratorBase(configuration) !== sha || !["english", "polish"].some(name => Object.keys(highlightStore.snapshot()[name]).length)) {
+            const localEmpty = !["english", "polish"].some(name => Object.keys(highlightStore.snapshot()[name]).length);
+            const remoteHasStrokes = ["english", "polish"].some(name => Object.values(own.data.highlights[name] || {}).some(strokes => Array.isArray(strokes) && strokes.length));
+            if (collaboratorBase(configuration) !== sha || (localEmpty && remoteHasStrokes)) {
               await applyHighlightData(own.data);
+              refreshedOwn = true;
             }
           } else if (collaboratorBase(configuration) && collaboratorBase(configuration) !== "missing") {
             throw new Error("Własny plik zniknął z GitHuba. Zachowano lokalną kopię.");
@@ -863,22 +893,47 @@
             const response = await fetch(githubApiUrl(ownConfiguration), {
               method: "PUT", headers: { ...githubHeaders(configuration), "Content-Type": "application/json" }, body: JSON.stringify(body)
             });
-            if (!response.ok) throw new Error("Zapis zakreśleń nie powiódł się (HTTP " + response.status + "). Zmiany pozostają lokalnie; ponowimy synchronizację.");
+            if (!response.ok) {
+              const detail = response.status === 401 ? "Token jest nieprawidłowy lub wygasł." :
+                response.status === 403 || response.status === 404 ? "Sprawdź dostęp do repozytorium i uprawnienie Contents: Read and write." :
+                response.status === 409 ? "GitHub zgłosił konflikt zapisu; ponowimy synchronizację." : "Ponowimy synchronizację.";
+              throw new Error("Zapis zakreśleń nie powiódł się (HTTP " + response.status + "). " + detail + " Zmiany pozostają lokalnie.");
+            }
             const result = await response.json();
             if (!result?.content?.sha) throw new Error("GitHub nie zwrócił identyfikatora zapisanego pliku.");
             rememberCollaboratorBase(configuration, result.content.sha);
-            if (uploadedVersion === syncChangeVersion) setSyncPending(false);
+            uploaded = true;
+            if (uploadedVersion === syncChangeVersion) {
+              setSyncPending(false);
+              setSyncStatus("Wysłano własne zakreślenia: " + formatSyncTime() + ". Odświeżanie współpracy…", "working");
+              showToast("Zakończono wysyłanie. Twoje zakreślenia zostały zapisane na GitHubie.", "success", 6_000);
+            } else {
+              setSyncStatus("Wysłano wcześniejsze zmiany. Nowsze zakreślenia nadal czekają na wysłanie.");
+              showToast("Wysłano wcześniejsze zmiany. Nowsze zakreślenia zostaną wysłane później.", "warning", 7_000);
+            }
           }
         }
-        await refreshPeerLayers(configuration);
+        const peersChanged = await refreshPeerLayers(configuration, Boolean(own) || uploaded);
         lastSyncPull = Date.now();
         if (ownConflict) throw new Error("Własny plik zmieniono na innym urządzeniu. Zachowano lokalne zmiany bez nadpisywania GitHuba.");
         setSyncStatus("Współpraca: " + account.login + " • " + formatSyncTime() + (syncPending ? " • zmiany oczekują" : ""));
+        if (!uploaded && (!quiet || !collaborationConnected || lastCollaborationError || peersChanged || refreshedOwn)) {
+          showToast(syncPending ? "Odświeżono współpracę. Własne zmiany czekają na wysłanie." :
+            "Zakończono pobieranie. Zakreślenia współpracy są aktualne.", syncPending ? "warning" : "success", 6_000);
+        } else if (uploaded && peersChanged) {
+          showToast("Pobrano również zmiany współpracy.", "success", 6_000);
+        }
+        collaborationConnected = true;
+        lastCollaborationError = "";
         return true;
       } catch (error) {
         console.error(error);
-        setSyncStatus(error.message || "Błąd współpracy.", "error");
-        if (!quiet) showToast(error.message || "Błąd współpracy.", "error");
+        const message = error.message || "Błąd współpracy.";
+        setSyncStatus(message, "error");
+        // Background polling must surface failures, but repeating the same
+        // alert every 20 seconds is not useful. Manual runs always report it.
+        if (!quiet || lastCollaborationError !== message) showToast(message, "error", 8_000);
+        lastCollaborationError = message;
         return false;
       } finally {
         syncInProgress = false;
@@ -1046,7 +1101,7 @@
     });
 
     document.querySelectorAll(".sync-settings-toggle").forEach((button) => button.addEventListener("click", () => {
-      updateSyncInterface();
+      updateSyncInterface({ preserveStatus: true });
       syncDialog.showModal();
     }));
     syncButton.addEventListener("click", async () => {
@@ -1526,7 +1581,7 @@
       else pullHighlights({ quiet: true });
     }
     setInterval(() => {
-      if (!syncPending && document.visibilityState === "visible") pullHighlights({ quiet: true });
+      if (syncConfiguration().mode !== "collaborate" && !syncPending && document.visibilityState === "visible") pullHighlights({ quiet: true });
     }, syncRefreshInterval);
     setInterval(() => {
       if (syncConfiguration().mode === "collaborate" && document.visibilityState === "visible") syncCollaboration({ upload: syncPending, quiet: true });
