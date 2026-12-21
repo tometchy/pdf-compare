@@ -39,7 +39,10 @@ The eraser affects only your own strokes. Local databases are isolated by book,
 repository, path and account. The old single-person database is not migrated or
 deleted. Both users must switch to the new mode to avoid continuing to edit the
 old shared file. Remote layers are refreshed every 20 seconds while visible; own
-edits upload after 5 seconds of inactivity or during the next refresh. GitHub is
+edits upload after 5 seconds of inactivity or during the next refresh. Toasts
+confirm uploads only after GitHub acknowledges the write, show errors even
+during background synchronization, and announce new remote changes without
+repeating unchanged refreshes or identical background failures. GitHub is
 not a realtime transport: connection failures or concurrent commits can delay
 visibility. Failed writes retain pending changes. Concurrent edits from the same
 account on different devices are detected and not overwritten; use separate
